@@ -64,7 +64,11 @@ BRIEFING_PROMPT = """
 2. 구체 정보 필수: 인명(발음 기준 한국어), 수치, 날짜, 기업명 등을 명시
 3. 하나의 기사 = 하나의 명확한 주제. 다른 주제를 억지로 묶지 말 것
 4. 중복·유사 기사는 하나로 통합
-5. 리드: 이날 핵심을 1~2문장으로, 간결하게
+5. 리드: 이날 핵심 3가지를 각 한 줄씩, 줄바꿈(\n)으로 구분해 3줄 요약으로 작성
+8. 각 기사 항목에 근거가 된 수집 기사의 번호를 source_refs에 표기
+   - 한국·한일 후보 기사는 "K번호", 일본 일반 뉴스는 "G번호" 형식 (예: ["K3"], ["G12", "G15"])
+   - 중복·유사 기사를 통합한 경우 근거 기사 번호를 모두 표기
+   - 수집된 기사에 없는 기관명·인명·수치를 새로 만들지 말 것. 소제목(headline)에 등장하는 고유명사는 본문에도 반드시 등장할 것
 6. 기사 분량: 한국관련 3~4문장 / 일반뉴스 1~2문장
 7. 기사 건수:
    - korea_section: 선정 기준을 통과한 기사 전부 포함. 최소 3건, 최대 8건
@@ -97,14 +101,14 @@ BRIEFING_PROMPT = """
 
 [답변 형식] 마크다운 없이 JSON만, 설명 텍스트 절대 불포함:
 {{
-  "title": "날짜 없이 핵심 내용만 담은 짧은 부제목 (예: '미·이란 협상 재개 및 주요 사회 소식')",
-  "lead": "이번 브리핑 핵심을 1~2문장으로 요약",
+  "title": "검색 키워드가 되는 핵심 이슈 2개를 앞부분에 배치한 부제목, 40자 이내, 과장·낚시성 표현 금지 (예: '일본은행 금리 인상·엔화 약세, 오늘의 일본 주요 소식')",
+  "lead": "핵심 3가지를 각 한 줄씩 줄바꿈(\n)으로 구분한 3줄 요약",
   "has_korea_news": true 또는 false,
   "korea_section": [
-    {{"headline": "기사제목 (구체적 인명·사건명 포함)", "body": "3~4문장. 직접인용 금지. 구체적 수치·인명·날짜 포함"}}
+    {{"headline": "기사제목 (구체적 인명·사건명 포함)", "body": "3~4문장. 직접인용 금지. 구체적 수치·인명·날짜 포함", "source_refs": ["K1"]}}
   ],
   "japan_section": [
-    {{"headline": "기사제목", "body": "1~2문장. 직접인용 금지"}}
+    {{"headline": "기사제목", "body": "1~2문장. 직접인용 금지", "source_refs": ["G1"]}}
   ],
   "labels": ["브리핑", "일본뉴스브리핑"]
 }}
@@ -317,8 +321,9 @@ def _format_history_for_prompt(history):
     return "\n".join(lines)
 
 
-def _format_news_for_prompt(articles):
-    """뉴스 기사를 프롬프트용 텍스트로 변환"""
+def _format_news_for_prompt(articles, prefix="G"):
+    """뉴스 기사를 프롬프트용 텍스트로 변환. 번호는 K1/G1 형식으로 표기해
+    Gemini가 각 브리핑 항목에 source_refs로 근거 기사를 지정할 수 있게 한다."""
     if not articles:
         return "없음"
     lines = []
@@ -326,7 +331,7 @@ def _format_news_for_prompt(articles):
         pub = a.get("pubDate", "")
         content = (a.get("content") or "")[:200]
         tag = " [연속보도]" if a.get("is_followup") else ""
-        lines.append(f"{i}. 【{a['source']}】{a['title']}{tag} ({pub})\n   {content}")
+        lines.append(f"{prefix}{i}. 【{a['source']}】{a['title']}{tag} ({pub})\n   {content}")
     return "\n".join(lines)
 
 
@@ -335,6 +340,38 @@ def _strip_json_fence(text):
     text = re.sub(r"^```(?:json)?\s*\n?", "", text)
     text = re.sub(r"\n?```\s*$", "", text)
     return text.strip()
+
+
+def _attach_sources(briefing, korea_articles, general_articles):
+    """각 브리핑 항목의 source_refs(K/G 번호)를 원본 기사 정보로 변환해
+    item["_sources"]에 [{source, link, pubDate}] 형태로 붙인다.
+    반환: 출처가 하나도 연결되지 않은 항목의 headline 목록 (품질 검사 결과)."""
+    pools = {"K": korea_articles, "G": general_articles}
+    missing = []
+    for section in ("korea_section", "japan_section"):
+        for item in briefing.get(section) or []:
+            sources = []
+            seen_links = set()
+            for ref in item.get("source_refs") or []:
+                m = re.match(r"^\s*([KG])(\d+)\s*$", str(ref))
+                if not m:
+                    continue
+                pool = pools[m.group(1)]
+                idx = int(m.group(2)) - 1
+                if 0 <= idx < len(pool):
+                    a = pool[idx]
+                    link = a.get("link", "")
+                    if link and link not in seen_links:
+                        seen_links.add(link)
+                        sources.append({
+                            "source": a.get("source", ""),
+                            "link": link,
+                            "pubDate": a.get("pubDate", ""),
+                        })
+            item["_sources"] = sources
+            if not sources:
+                missing.append(item.get("headline", "(제목 없음)"))
+    return missing
 
 
 def generate_briefing(news_dict, slot="아침", telegram_notify_fn=None):
@@ -364,8 +401,8 @@ def generate_briefing(news_dict, slot="아침", telegram_notify_fn=None):
     # negative constraint 생성 (한국관련 기사 entity만 사용)
     neg_constraint = _build_negative_constraint(korea_trim)
 
-    korea_text   = _format_news_for_prompt(korea_trim)
-    general_text = _format_news_for_prompt(general_trim)
+    korea_text   = _format_news_for_prompt(korea_trim, prefix="K")
+    general_text = _format_news_for_prompt(general_trim, prefix="G")
 
     # JST(일본 표준시) 기준으로 날짜 문자열 생성
     now        = datetime.now(tz=JST)
@@ -460,6 +497,21 @@ def generate_briefing(news_dict, slot="아침", telegram_notify_fn=None):
             elif not still_missing:
                 print("[Entity 검증] 재생성 후 누락 해소")
 
+    # ── 원문 출처 연결 + 품질 검사 (2026-12-29 블로그 개선 ①) ───────────────
+    missing_sources = _attach_sources(briefing, korea_trim, general_trim)
+    total_items = len(briefing.get("korea_section") or []) + len(briefing.get("japan_section") or [])
+    print(f"[출처] {total_items - len(missing_sources)}/{total_items}개 항목에 원문 링크 연결")
+    if missing_sources:
+        print(f"[품질 검사] 출처 미연결 항목 {len(missing_sources)}건: {missing_sources}")
+        if telegram_notify_fn:
+            try:
+                telegram_notify_fn(
+                    "📰 *Japan News Bot*\n⚠️ 브리핑 항목 중 원문 출처가 연결되지 않은 항목이 "
+                    f"{len(missing_sources)}건 있습니다. (게시는 진행, 로그 확인 요망)"
+                )
+            except Exception:
+                pass
+
     # ── JMA 날씨 블록 추가 ───────────────────────────────────────────────────
     try:
         from weather_jma import get_today_weather, format_weather_block
@@ -477,7 +529,7 @@ def generate_briefing(news_dict, slot="아침", telegram_notify_fn=None):
 
     # ── 타이틀 덮어쓰기 (Gemini 날짜 할루시네이션 방지) ─────────────────────
     gemini_subtitle = briefing.get("title", "주요 뉴스")
-    briefing["title"] = f"{today} 일본 {slot} 뉴스 브리핑: {gemini_subtitle}"
+    briefing["title"] = f"{gemini_subtitle} | {today} 일본 {slot} 뉴스 브리핑"
     print(f"[Gemini] 브리핑 생성 완료: {briefing['title']}")
 
     # entity 메타데이터를 briefing에 저장 (Wiki 적재용)
